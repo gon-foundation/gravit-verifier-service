@@ -13,7 +13,10 @@ export interface Artifact {
 export interface VerifyResponse {
   result: { decision: Record<string, any>; explanation: Record<string, any> };
   receipt: Record<string, any>; signature: string; entry_hash: string;
+  /** Experimental ML-DSA-65 signature over the same bytes (TEST key); null for older receipts. */
+  signature_mldsa?: string | null;
 }
+export type PqCheck = "ok" | "absent" | "no key" | "unsupported" | string;
 export declare class Client {
   constructor(apiKey: string, baseUrl?: string);
   verify(artifact: Artifact, opts?: { registry?: { registry: string; signatures: string; trust_root: string }; useTestRegistry?: boolean }): Promise<VerifyResponse>;
@@ -25,6 +28,10 @@ export declare class Client {
   logProof(entryHash: string): Promise<{ proof: { entry_hash: string; leaf_index: number; tree_size: number; root: string; proof: string[] }; head: Record<string, any>; head_signature: string; time: Record<string, any>; head_url: string }>;
   status(): Promise<{ status: string; verifier_version: string; capability_gate: string; graviteron: string }>;
   usage(): Promise<{ plan: string; plan_until: string | null; month: string; used: number; limit: number }>;
-  serviceKey(): Promise<{ key_id: string; public_key: string; algorithm: string }>;
+  serviceKey(): Promise<{ key_id: string; public_key: string; algorithm: string; post_quantum?: Record<string, any> }>;
 }
 export declare function verifyLogInclusion(resp: { proof: Record<string, any>; head: Record<string, any> }): Promise<boolean>;
+export declare function canonicalReceipt(receipt: Record<string, any>): string;
+export declare function checkMlDsa(receipt: Record<string, any>, signatureB64: string | null | undefined, keyDoc: Record<string, any>): Promise<PqCheck>;
+export declare function verifyReceipt(response: VerifyResponse, keyDoc: Record<string, any>): Promise<{ ok: boolean; problems: string[]; ed25519: string; postQuantum: PqCheck }>;
+export declare function checkLogRootSlhDsa(resp: { head: Record<string, any>; root_slhdsa?: Record<string, any> | null }, keyDoc: Record<string, any>): Promise<PqCheck>;
