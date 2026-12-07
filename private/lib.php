@@ -27,6 +27,9 @@ function gv_db(): PDO {
                  created TEXT NOT NULL, decision_id TEXT NOT NULL, artifact_id TEXT NOT NULL, state TEXT, status TEXT NOT NULL,
                  receipt TEXT NOT NULL, signature TEXT NOT NULL, entry_hash TEXT NOT NULL, result TEXT NOT NULL,
                  PRIMARY KEY (account_id, seq))');
+    // P3 (7 Dec 2026): second, post-quantum signature of each receipt (ML-DSA-65, TEST key); NULL for older receipts.
+    $cols = array_column($db->query('PRAGMA table_info(entries)')->fetchAll(), 'name');
+    if (!in_array('signature_mldsa', $cols, true)) { $db->exec('ALTER TABLE entries ADD COLUMN signature_mldsa TEXT'); }
     @chmod(gv_dir() . '/data/service.sqlite', 0600);
     return $db;
 }
@@ -58,9 +61,30 @@ function gv_service_key(): array {
 
 function gv_public_key_doc(): array {
     $k = gv_service_key();
-    return ['service' => GV_SERVICE, 'algorithm' => 'Ed25519', 'key_id' => $k['key_id'],
+    $doc = ['service' => GV_SERVICE, 'algorithm' => 'Ed25519', 'key_id' => $k['key_id'],
             'public_key' => base64_encode($k['pk']),
             'note' => 'Signs receipts of the hosted Gravit Verifier. Receipts are hash-chained per account; verify offline with the SDK.'];
+    $pq = json_decode((string)@file_get_contents(gv_dir() . '/data/pq_keys.json'), true);
+    if (is_array($pq)) { $doc['post_quantum'] = $pq; }
+    return $doc;
+}
+
+/** ML-DSA-65 signature (base64) over exactly the bytes the Ed25519 receipt signature covers, by pq_sign.py.
+ *  Experimental and TEST key: on any failure the receipt keeps its Ed25519 signature and this returns null. */
+function gv_pq_sign(string $canon): ?string {
+    $home = getenv('HOME') ?: '/tmp';
+    $env = ['PATH' => '/usr/local/bin:/usr/bin:/bin', 'HOME' => $home, 'PYTHONDONTWRITEBYTECODE' => '1'];
+    if (is_dir("$home/.local/lib/python3.12/site-packages")) { $env['PYTHONPATH'] = "$home/.local/lib/python3.12/site-packages"; }
+    $p = @proc_open([gv_python(), gv_dir() . '/pq_sign.py'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
+    if (!is_resource($p)) { error_log('gravit pq_sign could not start'); return null; }
+    fwrite($pipes[0], $canon); fclose($pipes[0]);
+    $out = trim((string)stream_get_contents($pipes[1])); $err = stream_get_contents($pipes[2]);
+    fclose($pipes[1]); fclose($pipes[2]);
+    $rc = proc_close($p);
+    if ($rc !== 0 || !preg_match('#^[A-Za-z0-9+/]+=*$#', $out) || strlen(base64_decode($out)) !== 3309) {
+        error_log("gravit pq_sign rc=$rc err=" . substr((string)$err, 0, 300)); return null;
+    }
+    return $out;
 }
 
 function gv_new_id(string $prefix, int $bytes = 16): string { return $prefix . bin2hex(random_bytes($bytes)); }
@@ -120,7 +144,7 @@ function gv_run_worker(string $body): array {
     return [$meta, $lines[1] ?? ''];
 }
 
-/** Append a signed, hash-chained receipt for this account. Returns [receipt, signature, entry_hash]. */
+/** Append a signed, hash-chained receipt for this account. Returns [receipt, signature, entry_hash, signature_mldsa|null]. */
 function gv_record(array $acct, array $meta, string $result): array {
     $db = gv_db();
     $db->beginTransaction();
@@ -141,11 +165,13 @@ function gv_record(array $acct, array $meta, string $result): array {
         if (isset($meta['registry_status'])) { $receipt['registry_status'] = $meta['registry_status']; }
         $canon = gv_canon($receipt);
         $sig = base64_encode(sodium_crypto_sign_detached($canon, $k['sk']));
+        $sig2 = gv_pq_sign($canon);
         $hash = hash('sha256', $canon);
-        $db->prepare('INSERT INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?)')->execute([
+        $db->prepare('INSERT INTO entries (account_id, seq, created, decision_id, artifact_id, state, status, receipt, signature,
+                      entry_hash, result, signature_mldsa) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')->execute([
             $acct['id'], $receipt['seq'], $receipt['issued_at'], $meta['decision_id'], $meta['artifact_id'], $meta['state'],
-            $meta['status'], $canon, $sig, $hash, $result]);
+            $meta['status'], $canon, $sig, $hash, $result, $sig2]);
         $db->commit();
-        return [$receipt, $sig, $hash];
+        return [$receipt, $sig, $hash, $sig2];
     } catch (Throwable $e) { $db->rollBack(); throw $e; }
 }

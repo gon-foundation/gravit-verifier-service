@@ -527,6 +527,13 @@
           },
           "entry_hash": {
             "type": "string"
+          },
+          "signature_mldsa": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Experimental (draft-gravit-gevp-13, Section 10): base64 ML-DSA-65 signature over the same canonical receipt JSON as `signature`, made with a TEST key (see post_quantum in /service-key). Null for receipts issued before 7 Dec 2026 or if signing failed; the Ed25519 signature is unaffected."
           }
         }
       }

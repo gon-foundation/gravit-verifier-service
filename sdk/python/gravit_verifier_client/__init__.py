@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 __all__ = ["Client", "ApiError", "canonical", "verify_response", "verify_export"]
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 DEFAULT_BASE = "https://gravitverifier.space/api/v1"
 
 
@@ -113,6 +113,31 @@ def _check_signature(receipt, signature_b64, key_doc):
     return None
 
 
+def _check_mldsa(receipt, signature_b64, key_doc):
+    """Second, post-quantum receipt signature (ML-DSA-65, experimental, TEST key). Returns "ok",
+    "absent" (older receipt, or none issued), "no key" (key_doc has no post_quantum part),
+    "unsupported" (cryptography without ML-DSA, needs >= 46) or a problem string."""
+    if not signature_b64:
+        return "absent"
+    pq = (key_doc.get("post_quantum") or {}).get("receipts")
+    if not pq:
+        return "no key"
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+    except ImportError:
+        return "unsupported"
+    try:
+        MLDSA65PublicKey.from_public_bytes(base64.b64decode(pq["public_key"])).verify(
+            base64.b64decode(signature_b64), canonical(receipt).encode())
+    except (InvalidSignature, ValueError):
+        return "ML-DSA-65 signature does not verify"
+    return "ok"
+
+
+_PQ_FINE = ("ok", "absent", "no key", "unsupported")
+
+
 def verify_response(response, key_doc, artifact=None):
     """Offline check of one /verify or /decisions/{id} response. Returns {"ok": bool, "problems": [...]}."""
     problems = []
@@ -128,19 +153,26 @@ def verify_response(response, key_doc, artifact=None):
         problems.append("decision_id differs between receipt and result")
     if artifact is not None and hashlib.sha256(canonical(artifact).encode()).hexdigest() != rc["request_sha256"]:
         problems.append("the artifact you sent does not match request_sha256")
-    return {"ok": not problems, "problems": problems}
+    pq = _check_mldsa(rc, response.get("signature_mldsa"), key_doc)
+    if pq not in _PQ_FINE:
+        problems.append(pq)
+    return {"ok": not problems, "problems": problems, "post_quantum": pq}
 
 
 def verify_export(export, key_doc=None):
     """Offline check of an /export: every signature, and an unbroken hash chain from the first entry.
     Pass key_doc obtained independently (e.g. pinned) instead of trusting the key inside the export."""
     key_doc = key_doc or export["service_key"]
-    problems, prev = [], None
+    problems, prev, pq_counts = [], None, {}
     for i, e in enumerate(export["entries"]):
         rc = e["receipt"]
         p = _check_signature(rc, e["signature"], key_doc)
         if p:
             problems.append(f"entry {i} (seq {rc.get('seq')}): {p}")
+        pq = _check_mldsa(rc, e.get("signature_mldsa"), key_doc)
+        pq_counts[pq] = pq_counts.get(pq, 0) + 1
+        if pq not in _PQ_FINE:
+            problems.append(f"entry {i} (seq {rc.get('seq')}): {pq}")
         if rc.get("account") != export["account"]:
             problems.append(f"entry {i}: belongs to another account")
         if prev is not None:
@@ -149,7 +181,8 @@ def verify_export(export, key_doc=None):
         elif rc["seq"] == 1 and rc["prev_entry_hash"] != "0" * 64:
             problems.append("first entry does not start the chain")
         prev = (rc["seq"], hashlib.sha256(canonical(rc).encode()).hexdigest())
-    return {"ok": not problems, "entries": len(export["entries"]), "head": prev[1] if prev else None, "problems": problems}
+    return {"ok": not problems, "entries": len(export["entries"]), "head": prev[1] if prev else None, "problems": problems,
+            "post_quantum": pq_counts}
 
 
 
@@ -187,4 +220,27 @@ def verify_log_proof(resp, key_doc):
                             [bytes.fromhex(x) for x in pr["proof"]])
     inc_ok = root is not None and root.hex() == head["root"] and pr["tree_size"] == head["tree_size"]
     return {"ok": sig_err is None and inc_ok, "head_signature": sig_err or "ok", "inclusion": inc_ok,
-            "time": resp.get("time", {}).get("state")}
+            "time": resp.get("time", {}).get("state"), "root_slhdsa": _check_slhdsa(head, resp.get("root_slhdsa"), key_doc)}
+
+
+def _check_slhdsa(head, part, key_doc):
+    """SLH-DSA-SHA2-128s signature of the log root (experimental, TEST key), checked only if the optional
+    package SLH-DSA is installed. Returns "ok", "absent", "no key", "unsupported" or a problem string."""
+    if not part:
+        return "absent"
+    pq = (key_doc.get("post_quantum") or {}).get("log_roots")
+    if not pq:
+        return "no key"
+    if part.get("public_key") != pq["public_key"]:
+        return "log root signed by a different SLH-DSA key"
+    try:
+        import slhdsa
+    except ImportError:
+        return "unsupported"
+    msg = "\n".join(["gravit-logroot-v1", part["date"], str(head["tree_size"]), head["root"]]).encode()
+    try:
+        ok = slhdsa.PublicKey.from_digest(base64.b64decode(pq["public_key"]), slhdsa.sha2_128s).verify_pure(
+            msg, base64.b64decode(part["signature"]), b"")
+    except Exception:
+        ok = False
+    return "ok" if ok else "SLH-DSA signature of the log root does not verify"
