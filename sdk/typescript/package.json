@@ -1,6 +1,6 @@
 {
   "name": "gravit-verifier-client",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Client for the hosted Gravit Verifier API",
   "license": "Apache-2.0",
   "type": "module",
@@ -17,11 +17,25 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/gravit-open-network-foundation/gravit-verifier-service.git",
+    "url": "git+https://github.com/gon-foundation/gravit-verifier-service.git",
     "directory": "sdk/typescript"
   },
   "publishConfig": {
     "access": "public",
     "provenance": true
+  },
+  "scripts": {
+    "test": "node --test test/sdk.test.mjs"
+  },
+  "peerDependencies": {
+    "@noble/post-quantum": ">=0.5.0"
+  },
+  "peerDependenciesMeta": {
+    "@noble/post-quantum": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@noble/post-quantum": "0.7.1"
   }
 }
