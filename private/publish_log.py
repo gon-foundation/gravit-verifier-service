@@ -6,7 +6,10 @@ receipt once published cannot be removed or changed without changing every later
   1. computes the RFC 9162 Merkle root over all leaves;
   2. signs the tree head with the service's Ed25519 key (same key as the receipts);
   3. asks independent RFC 3161 authorities to timestamp the signed tree head;
-  4. writes <web>/log/heads/<size>.json and <web>/log/latest.json.
+  4. writes <web>/log/heads/<size>.json and <web>/log/latest.json;
+  5. (P3, experimental) signs the root additionally with SLH-DSA-SHA2-128s, a TEST key, over the
+     four-line message of draft-gravit-gevp-13 Section 10.3, and writes <web>/log/keys.json.
+     A failure here never stops steps 1 to 4.
 Run daily from cron:  python3.12 ~/verifier-service/publish_log.py ~/www/gravitverifier.space/log
 """
 import base64
@@ -42,6 +45,20 @@ def service_key():
     return sk, hashlib.sha256(kp[64:96]).hexdigest()[:16]
 
 
+def logroot_message(date, tree_size, root_hex):
+    """draft-gravit-gevp-13, Section 10.3: four lines, no trailing line feed."""
+    return "\n".join(["gravit-logroot-v1", date, str(tree_size), root_hex]).encode("utf-8")
+
+
+def slhdsa_part(head):
+    import pq_keys
+    kp, pk = pq_keys.slhdsa_key()
+    date = head["written_at"][:10]
+    sig = kp.sign_pure(logroot_message(date, head["tree_size"], head["root"]), False, b"")
+    return {"algorithm": "SLH-DSA-SHA2-128s", "status": pq_keys.STATUS, "key_id": pq_keys.key_id(pk),
+            "public_key": base64.b64encode(pk).decode(), "date": date, "signature": base64.b64encode(sig).decode()}
+
+
 def main(out_dir):
     out = Path(out_dir)
     (out / "heads").mkdir(parents=True, exist_ok=True)
@@ -62,6 +79,12 @@ def main(out_dir):
             print(f"{op}: {e}", file=sys.stderr)
     doc = {"head": head, "signature": signature, "anchored_digest": digest.hex(),
            "anchors": [a.as_dict() for a in anchors], "time": time_fact(anchors)}
+    try:
+        import pq_keys
+        doc["slhdsa"] = slhdsa_part(head)
+        (out / "keys.json").write_text(json.dumps(pq_keys.public_doc(), indent=1, sort_keys=True) + "\n")
+    except Exception as e:  # experimental: the Ed25519 head is published regardless
+        print(f"slhdsa: {e}", file=sys.stderr)
     text = json.dumps(doc, indent=1, sort_keys=True) + "\n"
     (out / "heads" / f"{len(ls)}.json").write_text(text)
     (out / "latest.json").write_text(text)

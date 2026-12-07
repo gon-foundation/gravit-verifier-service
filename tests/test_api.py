@@ -18,6 +18,10 @@ for name in ["committed_two_strong", "result_false_contradicts", "two_keys_one_o
     assert 0.0 <= g["expected"] <= 1.0 and 0.0 <= g["uncertainty"] <= 1.0 and "calibration" in g
     chk = verify_response(res, kd, art)
     assert chk["ok"], (name, chk)
+    if kd.get("post_quantum"):
+        assert chk["post_quantum"] == "ok", (name, chk)
+        bad_pq = copy.deepcopy(res); bad_pq["signature_mldsa"] = bad_pq["signature_mldsa"][:-8] + "AAAAAAA="
+        assert not verify_response(bad_pq, kd, art)["ok"], "altered ML-DSA signature must be detected"
     ok += 1
     print(f"{name:32} {got['final_epistemic_state']:26} {got['status']:9} G={g['expected']:.3f} u={g['uncertainty']:.3f} receipt ok")
 # tampering is detected

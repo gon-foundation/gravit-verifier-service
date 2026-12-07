@@ -66,11 +66,11 @@ if ($path === '/v1/verify' && $method === 'POST') {
     if ($u['used'] >= $u['limit']) { err(429, "monthly limit of {$u['limit']} verifications reached for plan {$u['plan']}"); }
     try { [$meta, $result] = gv_run_worker($body); } catch (Throwable $e) { err(500, 'the verifier could not run; please try again'); }
     if (empty($meta['ok'])) { err(422, $meta['error'] ?? 'artifact rejected'); }
-    [$receipt, $sig, $hash] = gv_record($acct, $meta, $result);
+    [$receipt, $sig, $hash, $sig2] = gv_record($acct, $meta, $result);
     http_response_code(200);
     // The result is embedded byte for byte as the verifier produced it; result_sha256 in the receipt covers exactly these bytes.
     echo '{"result":' . $result . ',"receipt":' . gv_canon($receipt) . ',"signature":' . json_encode($sig) .
-         ',"entry_hash":' . json_encode($hash) . '}';
+         ',"signature_mldsa":' . json_encode($sig2) . ',"entry_hash":' . json_encode($hash) . '}';
     exit;
 }
 
@@ -93,10 +93,10 @@ if ($path === '/v1/gate' && $method === 'POST') {
     try { [$meta, $result] = gv_run_worker(json_encode(['gate' => $g, 'decision' => $decision], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)); }
     catch (Throwable $e) { err(500, 'the gate could not run; please try again'); }
     if (empty($meta['ok'])) { err(422, $meta['error'] ?? 'request rejected'); }
-    [$receipt, $sig, $hash] = gv_record($acct, $meta, $result);
+    [$receipt, $sig, $hash, $sig2] = gv_record($acct, $meta, $result);
     http_response_code(200);
     echo '{"result":' . $result . ',"receipt":' . gv_canon($receipt) . ',"signature":' . json_encode($sig) .
-         ',"entry_hash":' . json_encode($hash) . '}';
+         ',"signature_mldsa":' . json_encode($sig2) . ',"entry_hash":' . json_encode($hash) . '}';
     exit;
 }
 
@@ -111,6 +111,7 @@ if (preg_match('#^/v1/log/proof/([0-9a-f]{64})$#', $path, $m) && $method === 'GE
     if (empty($meta['ok'])) { err(409, $meta['error'] ?? 'not yet published'); }
     unset($meta['ok']);
     out(200, ['proof' => $meta, 'head' => $latest['head'], 'head_signature' => $latest['signature'],
+              'root_slhdsa' => $latest['slhdsa'] ?? null,
               'time' => $latest['time'], 'head_url' => 'https://gravitverifier.space/log/heads/' . $latest['head']['tree_size'] . '.json']);
 }
 
@@ -159,21 +160,22 @@ if ($path === '/v1/decisions' && $method === 'GET') {
 }
 
 if (preg_match('#^/v1/decisions/([0-9a-f]{16})$#', $path, $m) && $method === 'GET') {
-    $st = gv_db()->prepare('SELECT receipt, signature, entry_hash, result FROM entries WHERE account_id = ? AND decision_id = ?
+    $st = gv_db()->prepare('SELECT receipt, signature, signature_mldsa, entry_hash, result FROM entries WHERE account_id = ? AND decision_id = ?
                             ORDER BY seq DESC LIMIT 1');
     $st->execute([$acct['id'], $m[1]]);
     $r = $st->fetch();
     if (!$r) { err(404, 'no decision with this id in your account'); }
     echo '{"result":' . $r['result'] . ',"receipt":' . $r['receipt'] . ',"signature":' . json_encode($r['signature']) .
-         ',"entry_hash":' . json_encode($r['entry_hash']) . '}';
+         ',"signature_mldsa":' . json_encode($r['signature_mldsa']) . ',"entry_hash":' . json_encode($r['entry_hash']) . '}';
     exit;
 }
 
 if ($path === '/v1/export' && $method === 'GET') {
     $from = max(1, (int)($_GET['from_seq'] ?? 1));
-    $st = gv_db()->prepare('SELECT receipt, signature FROM entries WHERE account_id = ? AND seq >= ? ORDER BY seq LIMIT 10000');
+    $st = gv_db()->prepare('SELECT receipt, signature, signature_mldsa FROM entries WHERE account_id = ? AND seq >= ? ORDER BY seq LIMIT 10000');
     $st->execute([$acct['id'], $from]);
-    $entries = array_map(fn($r) => '{"receipt":' . $r['receipt'] . ',"signature":' . json_encode($r['signature']) . '}', $st->fetchAll());
+    $entries = array_map(fn($r) => '{"receipt":' . $r['receipt'] . ',"signature":' . json_encode($r['signature']) .
+                                   ',"signature_mldsa":' . json_encode($r['signature_mldsa']) . '}', $st->fetchAll());
     echo '{"format":"gravit-verifier-export-1","service_key":' . gv_canon(gv_public_key_doc()) . ',"account":' .
          json_encode($acct['public_id']) . ',"entries":[' . implode(',', $entries) . ']}';
     exit;
