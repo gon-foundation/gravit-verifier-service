@@ -52,6 +52,11 @@ if ($path === '/v1/plans' && $method === 'GET') {
                                       'pricing' => 'CHF price converted at the current TON/CHF rate, fixed for ' . GV_TON_ORDER_HOURS . ' hours'],
                             'bitcoin' => ['open' => gv_btcpay() !== null, 'via' => 'BTCPay Server']]]);
 }
+// Closed until the service runs Capability Gate 0.3 (signed decisions and overrides, single use).
+if ($path === '/v1/gate') {
+    header('Retry-After: 604800');
+    err(503, 'POST /v1/gate is closed until the service runs Capability Gate 0.3 (signed inputs, single use); see https://github.com/gon-foundation/capability-gate');
+}
 if ($path === '/v1' || $path === '/') { out(200, ['service' => GV_SERVICE, 'api' => 'v1', 'docs' => 'https://gravitverifier.space/docs/']); }
 
 $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
