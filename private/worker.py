@@ -25,7 +25,6 @@ import capability_gate as cg  # noqa: E402
 GATE_VERSION = "capability-gate 0.3.0"
 
 DATA = Path(__file__).resolve().parent / "data"
-FIELDS = ("record_id", "theta", "result", "verifier_id", "timestamp", "provenance", "integrity_hash")
 
 
 def canon(obj):
@@ -43,15 +42,12 @@ def request_from(a):
     evidence = a.get("evidence", [])
     if not isinstance(evidence, list) or len(evidence) > 500:
         fail("artifact.evidence must be a list of at most 500 records")
-    records = []
     for i, e in enumerate(evidence):
         if not isinstance(e, dict):
             fail(f"evidence[{i}] must be an object")
-        missing = [k for k in FIELDS if k not in e]
-        if missing:
-            fail(f"evidence[{i}] lacks {', '.join(missing)}")
-        records.append(EvidenceRecord(**{k: e[k] for k in FIELDS},
-                                      key_id=e.get("key_id", ""), signature=e.get("signature", "")))
+    # As in the reference implementation: a Record that lacks a required member is malformed and is
+    # excluded from the decision (listed in excluded_evidence); it does not reject the whole request.
+    records = [EvidenceRecord.from_json(e) for e in evidence]
     claimed = a.get("claimed_state")
     try:
         state = EpistemicState(claimed) if claimed else None
@@ -75,7 +71,7 @@ def graviteron_block(req, registry):
         admissible, _ = screen_evidence(registry, req.artifact_id, req.evidence)
         pairs = [(op, e.result) for e, op in admissible]
     else:
-        pairs = [(e.verifier_id, e.result) for e in req.evidence]
+        pairs = [(e.verifier_id, e.result) for e in req.evidence if isinstance(e.verifier_id, str)]  # malformed Records are excluded
     pairs = [(op, r) for op, r in pairs if r is True or r is False or r is None]
     g = graviteron(pairs)
     return {"expected": round(g.expected, 6), "uncertainty": round(g.u, 6), "belief": round(g.b, 6),
