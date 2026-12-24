@@ -27,9 +27,10 @@ export class Client {
   verify(artifact, { registry, useTestRegistry = true } = {}) {
     return this.call("POST", "/verify", { artifact, use_test_registry: useTestRegistry, ...(registry ? { registry } : {}) });
   }
-  gate(capability, policy, { action, actionHash, decisionId, overrides } = {}) {
+  gate(capability, policy, { action, actionHash, decisionId, overrides, grants, trust, context } = {}) {
     return this.call("POST", "/gate", { capability, policy, ...(action ? { action } : {}), ...(actionHash ? { action_hash: actionHash } : {}),
-      ...(decisionId ? { decision_id: decisionId } : {}), ...(overrides ? { overrides } : {}) });
+      ...(decisionId ? { decision_id: decisionId } : {}), ...(overrides ? { overrides } : {}), ...(grants ? { grants } : {}),
+      ...(trust ? { trust } : {}), ...(context ? { context } : {}) });
   }
   logProof(entryHash) { return this.call("GET", `/log/proof/${entryHash}`); }
   status() { return fetch(this.base + "/status").then(r => r.json()); }

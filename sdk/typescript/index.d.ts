@@ -23,8 +23,10 @@ export declare class Client {
   decisions(limit?: number): Promise<Array<Record<string, any>>>;
   decision(id: string): Promise<VerifyResponse>;
   export(fromSeq?: number): Promise<Record<string, any>>;
-  gate(capability: string, policy: { revision: string; allowed: string[]; frontier: string[]; forbidden: string[]; override_quorum?: number },
-       opts?: { action?: Record<string, unknown>; actionHash?: string; decisionId?: string; overrides?: Array<{ authority: string; action_hash: string }> }): Promise<VerifyResponse>;
+  gate(capability: string, policy: { revision: string; allowed: string[]; frontier: string[]; forbidden: string[]; override_quorum?: number; consequence?: Record<string, string> },
+       opts?: { action?: Record<string, unknown>; actionHash?: string; decisionId?: string; overrides?: Array<{ authority: string; action_hash: string; sig: string }>;
+                grants?: Array<{ grant_id: string; capability: string; action_hash: string; source: "explicit_human" | "signed_delegation"; principal: string; sig: string }>;
+                trust?: { principals?: Record<string, string>; authorities?: Record<string, string> }; context?: Record<string, unknown> }): Promise<VerifyResponse>;
   logProof(entryHash: string): Promise<{ proof: { entry_hash: string; leaf_index: number; tree_size: number; root: string; proof: string[] }; head: Record<string, any>; head_signature: string; time: Record<string, any>; head_url: string }>;
   status(): Promise<{ status: string; verifier_version: string; capability_gate: string; graviteron: string }>;
   usage(): Promise<{ plan: string; plan_until: string | null; month: string; used: number; limit: number }>;

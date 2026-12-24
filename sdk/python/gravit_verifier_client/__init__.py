@@ -57,18 +57,18 @@ class Client:
             body["registry"] = registry
         return self._call("POST", "/verify", body)
 
-    def gate(self, capability, policy, action=None, action_hash=None, decision_id=None, overrides=None):
-        """Capability Gate: may `capability` be used for this exact action? Fail-closed; only state SAFE permits.
-        A frontier capability needs decision_id of a Verified Fact whose artifact_id equals the action hash."""
+    def gate(self, capability, policy, action=None, action_hash=None, decision_id=None, overrides=None,
+             grants=None, trust=None, context=None):
+        """Capability Gate 0.3: may `capability` be used for this exact action? Fail-closed; only state SAFE permits.
+        A frontier capability needs decision_id of a Verified Fact whose artifact_id equals the action hash.
+        Grants and overrides must be signed (Ed25519) by keys listed in trust; a decision or grant permits one action once."""
         body = {"capability": capability, "policy": policy}
-        if action is not None:
-            body["action"] = action
-        if action_hash is not None:
-            body["action_hash"] = action_hash
-        if decision_id is not None:
-            body["decision_id"] = decision_id
-        if overrides:
-            body["overrides"] = overrides
+        for k, v in (("action", action), ("action_hash", action_hash), ("decision_id", decision_id)):
+            if v is not None:
+                body[k] = v
+        for k, v in (("overrides", overrides), ("grants", grants), ("trust", trust), ("context", context)):
+            if v:
+                body[k] = v
         return self._call("POST", "/gate", body)
 
     def status(self):

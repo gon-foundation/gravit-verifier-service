@@ -1,7 +1,7 @@
 <?php
 // Gravit Verifier hosted API v1. Routes: POST /api/v1/verify, GET /api/v1/decisions[/{decision_id}],
 // GET /api/v1/export, GET /api/v1/usage, GET /api/v1/service-key, GET /api/v1/status, GET /api/v1/openapi.json,
-// POST /api/v1/gate.
+// POST /api/v1/gate (Capability Gate 0.3).
 declare(strict_types=1);
 // The private directory sits in the account's home: two levels up on the current host, three on the former one.
 $gvPrivate = getenv('GV_PRIVATE') ?: (is_dir(dirname(__DIR__, 2) . '/verifier-service') ? dirname(__DIR__, 2) : dirname(__DIR__, 3)) . '/verifier-service';
@@ -52,11 +52,6 @@ if ($path === '/v1/plans' && $method === 'GET') {
                                       'pricing' => 'CHF price converted at the current TON/CHF rate, fixed for ' . GV_TON_ORDER_HOURS . ' hours'],
                             'bitcoin' => ['open' => gv_btcpay() !== null, 'via' => 'BTCPay Server']]]);
 }
-// Closed until the service runs Capability Gate 0.3 (signed decisions and overrides, single use).
-if ($path === '/v1/gate') {
-    header('Retry-After: 604800');
-    err(503, 'POST /v1/gate is closed until the service runs Capability Gate 0.3 (signed inputs, single use); see https://github.com/gon-foundation/capability-gate');
-}
 if ($path === '/v1' || $path === '/') { out(200, ['service' => GV_SERVICE, 'api' => 'v1', 'docs' => 'https://gravitverifier.space/docs/']); }
 
 $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
@@ -95,10 +90,25 @@ if ($path === '/v1/gate' && $method === 'POST') {
         if (!$decision) { err(404, 'no decision with this decision_id in your account'); }
     }
     unset($g['decision_id']);
-    try { [$meta, $result] = gv_run_worker(json_encode(['gate' => $g, 'decision' => $decision], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)); }
+    // Decisions and grants of this request that this account has already used (single use, Capability Gate 0.3).
+    $cand = [];
+    if ($decision) { $cand[] = ['decision', (string)$decision['decision_id']]; }
+    foreach ((is_array($g['grants'] ?? null) ? $g['grants'] : []) as $gr) {
+        if (is_array($gr) && isset($gr['grant_id']) && is_scalar($gr['grant_id'])) { $cand[] = ['grant', (string)$gr['grant_id']]; }
+    }
+    $used = [];
+    $q = gv_db()->prepare('SELECT 1 FROM gate_used WHERE account_id = ? AND kind = ? AND id = ?');
+    foreach ($cand as $c) { $q->execute([$acct['id'], $c[0], $c[1]]); if ($q->fetchColumn()) { $used[] = $c; } }
+    try { [$meta, $result] = gv_run_worker(json_encode(['gate' => $g, 'decision' => $decision, 'used' => $used], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)); }
     catch (Throwable $e) { err(500, 'the gate could not run; please try again'); }
     if (empty($meta['ok'])) { err(422, $meta['error'] ?? 'request rejected'); }
-    [$receipt, $sig, $hash, $sig2] = gv_record($acct, $meta, $result);
+    $consume = is_array($meta['consume'] ?? null) ? $meta['consume'] : [];
+    unset($meta['consume']);
+    try { [$receipt, $sig, $hash, $sig2] = gv_record($acct, $meta, $result, $consume); }
+    catch (RuntimeException $e) {
+        if ($e->getMessage() === 'GV_ALREADY_USED') { err(409, 'this decision or grant has already permitted an action'); }
+        throw $e;
+    }
     http_response_code(200);
     echo '{"result":' . $result . ',"receipt":' . gv_canon($receipt) . ',"signature":' . json_encode($sig) .
          ',"signature_mldsa":' . json_encode($sig2) . ',"entry_hash":' . json_encode($hash) . '}';

@@ -27,6 +27,9 @@ function gv_db(): PDO {
                  created TEXT NOT NULL, decision_id TEXT NOT NULL, artifact_id TEXT NOT NULL, state TEXT, status TEXT NOT NULL,
                  receipt TEXT NOT NULL, signature TEXT NOT NULL, entry_hash TEXT NOT NULL, result TEXT NOT NULL,
                  PRIMARY KEY (account_id, seq))');
+    // Capability Gate 0.3 (Dec 2026): decisions and grants that have permitted an action; each permits one action once.
+    $db->exec('CREATE TABLE IF NOT EXISTS gate_used (account_id INTEGER NOT NULL REFERENCES accounts(id), kind TEXT NOT NULL,
+                 id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (account_id, kind, id))');
     // P3 (7 Dec 2026): second, post-quantum signature of each receipt (ML-DSA-65, TEST key); NULL for older receipts.
     $cols = array_column($db->query('PRAGMA table_info(entries)')->fetchAll(), 'name');
     if (!in_array('signature_mldsa', $cols, true)) { $db->exec('ALTER TABLE entries ADD COLUMN signature_mldsa TEXT'); }
@@ -145,7 +148,8 @@ function gv_run_worker(string $body): array {
 }
 
 /** Append a signed, hash-chained receipt for this account. Returns [receipt, signature, entry_hash, signature_mldsa|null]. */
-function gv_record(array $acct, array $meta, string $result): array {
+/** $consume: [[kind, id], ...] from the gate; stored with the receipt, so a repeat fails with GV_ALREADY_USED. */
+function gv_record(array $acct, array $meta, string $result, array $consume = []): array {
     $db = gv_db();
     $db->beginTransaction();
     try {
@@ -171,6 +175,11 @@ function gv_record(array $acct, array $meta, string $result): array {
                       entry_hash, result, signature_mldsa) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')->execute([
             $acct['id'], $receipt['seq'], $receipt['issued_at'], $meta['decision_id'], $meta['artifact_id'], $meta['state'],
             $meta['status'], $canon, $sig, $hash, $result, $sig2]);
+        foreach ($consume as $c) {
+            $u = $db->prepare('INSERT OR IGNORE INTO gate_used (account_id, kind, id, seq) VALUES (?,?,?,?)');
+            $u->execute([$acct['id'], (string)$c[0], (string)$c[1], $receipt['seq']]);
+            if ($u->rowCount() !== 1) { throw new RuntimeException('GV_ALREADY_USED'); }
+        }
         $db->commit();
         return [$receipt, $sig, $hash, $sig2];
     } catch (Throwable $e) { $db->rollBack(); throw $e; }

@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from graviteron_evidence import VERSION as GRAVITERON_VERSION, graviteron  # noqa: E402
 import capability_gate as cg  # noqa: E402
 
-GATE_VERSION = "capability-gate 0.1.0"
+GATE_VERSION = "capability-gate 0.3.0"
 
 DATA = Path(__file__).resolve().parent / "data"
 
@@ -86,9 +86,23 @@ def status():
 
 
 def gate(job):
-    """Capability Gate for one action. job: {"gate": {"capability", "action" | "action_hash", "policy",
-    "overrides"}, "decision": optional {"artifact_id", "decision_id", "state", "status"} from this account}.
-    A decision settles a frontier capability only if its artifact_id equals the action hash."""
+    """Capability Gate 0.3 for one action.
+
+    job: {"gate": {"capability", "action" | "action_hash", "policy", "overrides", "grants", "context",
+                   "trust": {"principals": {...}, "authorities": {...}}},
+          "decision": optional {"artifact_id", "decision_id", "state", "status"} read by the API from this account,
+          "used": [[kind, id], ...] decisions and grants this account has already used (from the API's ledger)}.
+
+    The decision is never taken from the client: the API looks it up in the account, and this worker
+    signs it with a key that exists only for this call, so it is the only verifier the gate trusts.
+    Grants and overrides must be signed by the keys the caller lists under trust; any "verifiers"
+    in the caller's trust are dropped. A decision or a grant permits one action once: the keys it
+    consumes are returned in "consume" and the API stores them in the same transaction as the receipt.
+    """
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    import base64
+
     g = job.get("gate") or {}
     if not isinstance(g, dict) or not isinstance(g.get("capability"), str) or not isinstance(g.get("policy"), dict):
         fail('body must be {"capability": str, "action": {...} or "action_hash": str, "policy": {...}}')
@@ -98,20 +112,52 @@ def gate(job):
         h = cg.sha3(g["action"])
     else:
         fail("action or action_hash is required")
-    d = job.get("decision")
+    lists = {}
+    for k in ("overrides", "grants"):
+        v = g.get(k) or []
+        if not isinstance(v, list) or not all(isinstance(i, dict) for i in v):
+            fail(f"{k} must be a list of objects")
+        lists[k] = v
+    t = g.get("trust") or {}
+    if not isinstance(t, dict):
+        fail("trust must be an object")
+    trust = {}
+    for role in ("principals", "authorities"):
+        keys = t.get(role) or {}
+        if not isinstance(keys, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in keys.items()):
+            fail(f"trust.{role} must map names to Ed25519 public keys (raw, base64)")
+        trust[role] = keys
+    context = g.get("context")
+    if context is not None and not isinstance(context, dict):
+        fail("context must be an object")
+
     decision = None
+    d = job.get("decision")
     if d:
+        sk = Ed25519PrivateKey.generate()
+        pub = base64.b64encode(sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode()
+        trust["verifiers"] = {"service": pub}
         verified = d.get("state") == "Verified Fact" and d.get("status") == "SUCCESS"
-        decision = {"action_hash": d.get("artifact_id"), "decision_id": d.get("decision_id"),
-                    "state": d.get("state"), "verdict": True if verified else None}
+        decision = cg.sign({"action_hash": d.get("artifact_id"), "decision_id": d.get("decision_id"),
+                            "state": d.get("state"), "verdict": True if verified else None, "key_id": "service"}, sk)
+
+    class Recorded(cg.Ledger):
+        consumed = []
+
+        def consume(self, keys):
+            self.consumed = [list(k) for k in keys]
+            super().consume(keys)
+
+    ledger = Recorded(tuple(u) for u in job.get("used") or [])
     try:
-        rec = cg.evaluate(g["capability"], h, g["policy"], decision, g.get("overrides") or ())
-    except (cg.PolicyError, KeyError, TypeError, ValueError) as e:
+        rec = cg.evaluate(g["capability"], h, g["policy"], decision, lists["overrides"], lists["grants"],
+                          context, trust, ledger)
+    except (cg.PolicyError, KeyError, TypeError, ValueError, AttributeError) as e:
         fail(f"policy not accepted: {e}")
     result = canon({"gate": rec})
     meta = {"ok": True, "request_sha256": hashlib.sha256(canon(g).encode()).hexdigest(),
             "decision_id": rec["record_id"][:16], "artifact_id": h, "status": "PERMITTED" if rec["permitted"] else "BLOCKED",
-            "state": rec["state"], "verifier_version": GATE_VERSION}
+            "state": rec["state"], "verifier_version": GATE_VERSION, "consume": ledger.consumed}
     sys.stdout.write(canon(meta) + "\n" + result + "\n")
 
 
