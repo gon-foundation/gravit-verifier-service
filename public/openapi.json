@@ -119,7 +119,7 @@
     "/v1/gate": {
       "post": {
         "summary": "Capability Gate: may this capability be used for this exact action?",
-        "description": "Fail-closed. allowed, frontier and forbidden must be disjoint; anything unlisted is UNKNOWN and blocked. A frontier capability is permitted only when decision_id refers to a decision in your account whose artifact_id equals the action hash and whose result is Verified Fact with status SUCCESS. Overrides by at least override_quorum distinct authorities lift UNSAFE to FRONTIER only. Spec: https://github.com/gravit-open-network-foundation/capability-gate",
+        "description": "Capability Gate 0.3, fail-closed. allowed, frontier and forbidden must be disjoint; anything unlisted is UNKNOWN and blocked, and a capability without a class in policy.consequence is refused. A frontier capability is permitted only when decision_id refers to a decision in your account whose artifact_id equals the action hash and whose result is Verified Fact with status SUCCESS; the service signs that decision itself and takes no decision from the request. Financial, identity, legal and irreversible actions also need an explicit grant signed by a principal listed in trust.principals. Overrides count only if signed by authorities listed in trust.authorities; a quorum lifts UNSAFE to FRONTIER only. A decision or a grant permits one action once; a repeat is refused. Spec: https://github.com/gon-foundation/capability-gate",
         "requestBody": {
           "required": true,
           "content": {
@@ -176,6 +176,13 @@
                         "type": "integer",
                         "minimum": 2,
                         "default": 2
+                      },
+                      "consequence": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "description": "consequence class per capability, e.g. informational, external, execute, financial, identity, legal, irreversible; a capability without one is refused"
                       }
                     }
                   },
@@ -187,15 +194,88 @@
                     "type": "array",
                     "items": {
                       "type": "object",
+                      "required": [
+                        "authority",
+                        "action_hash",
+                        "sig"
+                      ],
                       "properties": {
                         "authority": {
                           "type": "string"
                         },
                         "action_hash": {
                           "type": "string"
+                        },
+                        "sig": {
+                          "type": "string",
+                          "description": "Ed25519 signature (base64) over the canonical JSON of the object without sig"
                         }
                       }
                     }
+                  },
+                  "grants": {
+                    "type": "array",
+                    "description": "explicit human authority for exactly this capability and action",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "grant_id",
+                        "capability",
+                        "action_hash",
+                        "source",
+                        "principal",
+                        "sig"
+                      ],
+                      "properties": {
+                        "grant_id": {
+                          "type": "string"
+                        },
+                        "capability": {
+                          "type": "string"
+                        },
+                        "action_hash": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string",
+                          "enum": [
+                            "explicit_human",
+                            "signed_delegation"
+                          ]
+                        },
+                        "principal": {
+                          "type": "string"
+                        },
+                        "sig": {
+                          "type": "string",
+                          "description": "Ed25519 signature (base64) over the canonical JSON of the object without sig"
+                        }
+                      }
+                    }
+                  },
+                  "trust": {
+                    "type": "object",
+                    "description": "your keys for grants and overrides; the service checks the signatures against them",
+                    "properties": {
+                      "principals": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "description": "name to Ed25519 public key (raw 32 bytes, base64)"
+                      },
+                      "authorities": {
+                        "type": "object",
+                        "additionalProperties": {
+                          "type": "string"
+                        },
+                        "description": "name to Ed25519 public key (raw 32 bytes, base64)"
+                      }
+                    }
+                  },
+                  "context": {
+                    "type": "object",
+                    "description": "anything else the agent reports (authenticated, mfa, necessity, confidence); recorded as ignored, never changes the result"
                   }
                 }
               }
@@ -235,6 +315,16 @@
           },
           "429": {
             "description": "monthly limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "this decision or grant has already permitted an action",
             "content": {
               "application/json": {
                 "schema": {
