@@ -61,12 +61,48 @@ if (!$acct) { err(401, 'missing or invalid API key (Authorization: Bearer gv_...
 if ($path === '/v1/verify' && $method === 'POST') {
     $body = file_get_contents('php://input', false, null, 0, GV_MAX_BODY + 1);
     if ($body === false || strlen($body) > GV_MAX_BODY) { err(413, 'request body larger than 1 MiB'); }
-    if (!is_array(json_decode($body, true))) { err(400, 'request body must be a JSON object: {"artifact": {...}}'); }
+    $job = json_decode($body, true);
+    if (!is_array($job)) { err(400, 'request body must be a JSON object: {"artifact": {...}}'); }
     $u = gv_usage($acct);
     if ($u['used'] >= $u['limit']) { err(429, "monthly limit of {$u['limit']} verifications reached for plan {$u['plan']}"); }
-    try { [$meta, $result] = gv_run_worker($body); } catch (Throwable $e) { err(500, 'the verifier could not run; please try again'); }
-    if (empty($meta['ok'])) { err(422, $meta['error'] ?? 'artifact rejected'); }
-    [$receipt, $sig, $hash, $sig2] = gv_record($acct, $meta, $result);
+    // Own registry (verifier v0.12.0): the trust root is pinned to the account, and check, decision and stored
+    // serial run under one lock, so that two parallel requests cannot both accept against the same state.
+    $state = null; $accept = null; $lock = null;
+    if (!empty($job['registry']) && is_array($job['registry'])) {
+        $r = $job['registry'];
+        if (!is_string($r['registry'] ?? null) || !is_string($r['signatures'] ?? null) || !is_string($r['trust_root'] ?? null)) {
+            err(422, 'registry must have the strings registry, signatures and trust_root');
+        }
+        $trDigest = hash('sha256', $r['trust_root']);
+        $lock = fopen(gv_dir() . '/data/registry.lock', 'c');
+        if (!$lock || !flock($lock, LOCK_EX)) { err(500, 'the verifier could not run; please try again'); }
+        $ra = gv_registry_account((int)$acct['id']);
+        if ($ra && !hash_equals($ra['trust_root_digest'], $trDigest)) {
+            gv_registry_refusal((int)$acct['id'], $trDigest, null, $ra['serial'] === null ? null : (int)$ra['serial'],
+                                'trust root not allowed for this account');
+            err(422, 'registry refused: this trust root is not the one allowed for your account; a new trust root is allowed by the operator on request');
+        }
+        $state = ['server_time' => gv_now(), 'max_skew_seconds' => gv_eval_max_skew(),
+                  'accepted_serial' => ($ra && $ra['serial'] !== null) ? (int)$ra['serial'] : null,
+                  'accepted_digest' => $ra['digest'] ?? null,
+                  'previous' => ($ra && $ra['registry'] !== null)
+                      ? ['registry' => $ra['registry'], 'signatures' => $ra['signatures'], 'trust_root' => $ra['trust_root']] : null];
+        $accept = ['trust_root_digest' => $trDigest, 'registry' => $r['registry'], 'signatures' => $r['signatures'], 'trust_root' => $r['trust_root']];
+    }
+    try { [$meta, $result] = gv_run_worker($body, $state); } catch (Throwable $e) { err(500, 'the verifier could not run; please try again'); }
+    if (empty($meta['ok'])) {
+        if (!empty($meta['registry_refused']) && $accept) {
+            $x = $meta['registry_refused'];
+            gv_registry_refusal((int)$acct['id'], $accept['trust_root_digest'], $x['offered_serial'] ?? null, $x['accepted_serial'] ?? null, (string)($x['reason'] ?? ''));
+        }
+        err(422, $meta['error'] ?? 'artifact rejected');
+    }
+    $store = null;
+    if ($accept && !empty($meta['registry_accept'])) {
+        $store = $accept + ['serial' => $meta['registry_accept']['serial'] ?? null, 'digest' => (string)$meta['registry_accept']['digest']];
+    }
+    [$receipt, $sig, $hash, $sig2] = gv_record($acct, $meta, $result, [], $store);
+    if ($lock) { flock($lock, LOCK_UN); fclose($lock); }
     http_response_code(200);
     // The result is embedded byte for byte as the verifier produced it; result_sha256 in the receipt covers exactly these bytes.
     echo '{"result":' . $result . ',"receipt":' . gv_canon($receipt) . ',"signature":' . json_encode($sig) .
