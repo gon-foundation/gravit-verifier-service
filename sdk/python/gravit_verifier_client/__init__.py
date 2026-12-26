@@ -139,7 +139,7 @@ _PQ_FINE = ("ok", "absent", "no key", "unsupported")
 
 
 def verify_response(response, key_doc, artifact=None):
-    """Offline check of one /verify or /decisions/{id} response. Returns {"ok": bool, "problems": [...]}."""
+    """Offline check of one /verify, /gate or /decisions/{id} response. Returns {"ok": bool, "problems": [...]}."""
     problems = []
     rc = response["receipt"]
     p = _check_signature(rc, response["signature"], key_doc)
@@ -149,7 +149,10 @@ def verify_response(response, key_doc, artifact=None):
         problems.append("result does not match result_sha256 in the receipt")
     if response.get("entry_hash") and hashlib.sha256(canonical(rc).encode()).hexdigest() != response["entry_hash"]:
         problems.append("entry_hash does not match the receipt")
-    if rc["decision_id"] != response["result"]["decision"]["decision_id"]:
+    res = response["result"]
+    # a /gate receipt names the gate record: decision_id is the first 16 hex digits of its record_id
+    expected_id = res["gate"]["record_id"][:16] if "gate" in res else res["decision"]["decision_id"]
+    if rc["decision_id"] != expected_id:
         problems.append("decision_id differs between receipt and result")
     if artifact is not None and hashlib.sha256(canonical(artifact).encode()).hexdigest() != rc["request_sha256"]:
         problems.append("the artifact you sent does not match request_sha256")
