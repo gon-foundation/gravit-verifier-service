@@ -5,6 +5,8 @@ declare(strict_types=1);
 const GV_SERVICE = 'gravitverifier.space';
 const GV_PLANS = ['free' => 1000, 'pro' => 100000, 'enterprise' => 10000000];   // verifications per calendar month (UTC)
 const GV_MAX_BODY = 1048576;                                                   // 1 MiB
+// Own registries: largest allowed difference between artifact.context.evaluation_time and the service clock.
+function gv_eval_max_skew(): int { return (int)(getenv('GV_EVAL_MAX_SKEW') ?: 300); }
 
 function gv_dir(): string { return getenv('GV_PRIVATE') ?: __DIR__; }
 function gv_python(): string {
@@ -30,6 +32,16 @@ function gv_db(): PDO {
     // Capability Gate 0.3 (Dec 2026): decisions and grants that have permitted an action; each permits one action once.
     $db->exec('CREATE TABLE IF NOT EXISTS gate_used (account_id INTEGER NOT NULL REFERENCES accounts(id), kind TEXT NOT NULL,
                  id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (account_id, kind, id))');
+    // Registry rollback (verifier v0.12.0, 26 Dec 2026): per account the pinned trust root and the newest
+    // accepted own registry (kept whole, passed to the check as previous); refusals and admin actions.
+    $db->exec('CREATE TABLE IF NOT EXISTS registry_accounts (account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+                 trust_root_digest TEXT NOT NULL, serial INTEGER, digest TEXT, registry TEXT, signatures TEXT,
+                 trust_root TEXT, updated TEXT NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS registry_refusals (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,
+                 at TEXT NOT NULL, trust_root_digest TEXT NOT NULL, offered_serial INTEGER, accepted_serial INTEGER,
+                 reason TEXT NOT NULL)');
+    $db->exec('CREATE TABLE IF NOT EXISTS admin_log (id INTEGER PRIMARY KEY, at TEXT NOT NULL, action TEXT NOT NULL,
+                 detail TEXT NOT NULL)');
     // P3 (7 Dec 2026): second, post-quantum signature of each receipt (ML-DSA-65, TEST key); NULL for older receipts.
     $cols = array_column($db->query('PRAGMA table_info(entries)')->fetchAll(), 'name');
     if (!in_array('signature_mldsa', $cols, true)) { $db->exec('ALTER TABLE entries ADD COLUMN signature_mldsa TEXT'); }
@@ -129,18 +141,28 @@ function gv_usage(array $acct): array {
 
 /** Run the Python worker on the raw request body (passed unchanged, so signed numbers keep their exact form).
  *  Returns [meta array, raw canonical result JSON] or throws. */
-function gv_run_worker(string $body): array {
+/** $registryState: for the caller's own registry, the account's state (see worker.py); passed in a file
+ *  outside the request body, so the caller cannot supply it. */
+function gv_run_worker(string $body, ?array $registryState = null): array {
     $home = getenv('HOME') ?: (function_exists('posix_getpwuid') ? (posix_getpwuid(posix_geteuid())['dir'] ?? '/tmp') : '/tmp');
     $env = ['PATH' => '/usr/local/bin:/usr/bin:/bin', 'HOME' => $home, 'PYTHONDONTWRITEBYTECODE' => '1'];
     if (is_dir("$home/.local/lib/python3.12/site-packages")) { $env['PYTHONPATH'] = "$home/.local/lib/python3.12/site-packages"; }
+    $stateFile = null;
+    if ($registryState !== null) {
+        $stateFile = tempnam(gv_dir() . '/data', 'regstate');
+        chmod($stateFile, 0600);
+        file_put_contents($stateFile, json_encode($registryState, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        $env['GV_REGISTRY_STATE'] = $stateFile;
+    }
     $p = proc_open([gv_python(), gv_dir() . '/worker.py'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes,
                    null, $env);
-    if (!is_resource($p)) { throw new RuntimeException('worker could not start'); }
+    if (!is_resource($p)) { if ($stateFile) { @unlink($stateFile); } throw new RuntimeException('worker could not start'); }
     fwrite($pipes[0], $body);
     fclose($pipes[0]);
     $out = stream_get_contents($pipes[1]); $err = stream_get_contents($pipes[2]);
     fclose($pipes[1]); fclose($pipes[2]);
     $rc = proc_close($p);
+    if ($stateFile) { @unlink($stateFile); }
     $lines = explode("\n", trim((string)$out), 2);
     $meta = json_decode($lines[0] ?? '', true);
     if ($rc !== 0 || !is_array($meta)) { error_log("gravit worker rc=$rc err=" . substr($err, 0, 500)); throw new RuntimeException('worker failed'); }
@@ -149,7 +171,8 @@ function gv_run_worker(string $body): array {
 
 /** Append a signed, hash-chained receipt for this account. Returns [receipt, signature, entry_hash, signature_mldsa|null]. */
 /** $consume: [[kind, id], ...] from the gate; stored with the receipt, so a repeat fails with GV_ALREADY_USED. */
-function gv_record(array $acct, array $meta, string $result, array $consume = []): array {
+/** $registryAccept: the own registry to store as the account's newest accepted one, in the same transaction. */
+function gv_record(array $acct, array $meta, string $result, array $consume = [], ?array $registryAccept = null): array {
     $db = gv_db();
     $db->beginTransaction();
     try {
@@ -180,7 +203,31 @@ function gv_record(array $acct, array $meta, string $result, array $consume = []
             $u->execute([$acct['id'], (string)$c[0], (string)$c[1], $receipt['seq']]);
             if ($u->rowCount() !== 1) { throw new RuntimeException('GV_ALREADY_USED'); }
         }
+        if ($registryAccept !== null) {
+            $db->prepare('INSERT OR REPLACE INTO registry_accounts (account_id, trust_root_digest, serial, digest, registry,
+                          signatures, trust_root, updated) VALUES (?,?,?,?,?,?,?,?)')->execute([
+                $acct['id'], $registryAccept['trust_root_digest'], $registryAccept['serial'], $registryAccept['digest'],
+                $registryAccept['registry'], $registryAccept['signatures'], $registryAccept['trust_root'], $receipt['issued_at']]);
+        }
         $db->commit();
         return [$receipt, $sig, $hash, $sig2];
     } catch (Throwable $e) { $db->rollBack(); throw $e; }
+}
+
+// -- registry rollback (verifier v0.12.0) --------------------------------------------------------
+
+function gv_registry_account(int $accountId): ?array {
+    $st = gv_db()->prepare('SELECT * FROM registry_accounts WHERE account_id = ?');
+    $st->execute([$accountId]);
+    return $st->fetch() ?: null;
+}
+/** Kept outside the request's transaction, so a refusal is recorded even when nothing else is. */
+function gv_registry_refusal(int $accountId, string $trustRootDigest, $offered, $accepted, string $reason): void {
+    gv_db()->prepare('INSERT INTO registry_refusals (account_id, at, trust_root_digest, offered_serial, accepted_serial, reason)
+                      VALUES (?,?,?,?,?,?)')->execute([$accountId, gv_now(), $trustRootDigest,
+                      is_int($offered) ? $offered : null, is_int($accepted) ? $accepted : null, $reason]);
+}
+function gv_admin_log(string $action, array $detail): void {
+    gv_db()->prepare('INSERT INTO admin_log (at, action, detail) VALUES (?,?,?)')
+        ->execute([gv_now(), $action, json_encode($detail, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)]);
 }

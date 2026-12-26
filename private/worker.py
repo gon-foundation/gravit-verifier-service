@@ -7,16 +7,28 @@ stdin:  the raw API request body, unchanged:
 stdout: line 1: {"ok": true, "request_sha256", "decision_id", "artifact_id", "state", "status", "verifier_version"}
         line 2: the result {"decision": ..., "explanation": ...} as canonical JSON (sorted keys, no whitespace)
         or one line {"ok": false, "error": "..."}. Exit code 0 in both cases; non-zero only on a crash.
+
+With the caller's own registry, the PHP API passes the account's registry state in the file named by
+GV_REGISTRY_STATE (never in the request body, which the caller controls):
+        {"server_time", "max_skew_seconds", "accepted_serial", "accepted_digest",
+         "previous": null or {"registry", "signatures", "trust_root"}}
+The worker then requires artifact.context.evaluation_time within max_skew_seconds of server_time,
+applies check_registry_update (verifier >= v0.12.0, docs/registry-rollback.md) and judges expiry by
+server_time. Line 1 then carries "registry_accept": {"serial", "digest"} when the PHP API must store this registry
+as the newest accepted one, or, on a refusal, {"ok": false, "error", "registry_refused": {...}}.
 """
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
 import gravit_verifier
 from gravit_verifier.explain import explain
 from gravit_verifier.kernel import EpistemicState, EvidenceRecord, VerificationRequest, VerifierKernel
-from gravit_verifier.registry import RegistryError, TrustRoot, VerifierRegistry, screen_evidence
+from gravit_verifier.kernel import parse_utc_timestamp
+from gravit_verifier.registry import (RegistryError, TrustRoot, VerifierRegistry, check_registry_update, registry_in_force,
+                                     screen_evidence)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from graviteron_evidence import VERSION as GRAVITERON_VERSION, graviteron  # noqa: E402
@@ -178,6 +190,36 @@ def log_proof(q):
                             "proof": [p.hex() for p in merkle.inclusion_proof(leaves, i)]}) + "\n")
 
 
+def own_registry_checks(registry, artifact):
+    """Rollback, expiry and clock checks for the caller's own registry. Returns (registry or None, status, accept)."""
+    path = os.environ.get("GV_REGISTRY_STATE")
+    if not path:
+        fail("registry state unavailable; please try again")
+    st = json.loads(Path(path).read_text())
+    now = parse_utc_timestamp(st["server_time"])
+    ctx = artifact.get("context") if isinstance(artifact, dict) else None
+    et = parse_utc_timestamp(ctx.get("evaluation_time")) if isinstance(ctx, dict) else None
+    skew = int(st["max_skew_seconds"])
+    if et is None:
+        fail("with your own registry, artifact.context.evaluation_time is required (UTC, YYYY-MM-DDTHH:MM:SSZ)")
+    if abs(et - now) > skew:
+        fail(f"artifact.context.evaluation_time differs from the service clock ({st['server_time']}) by more than {skew} seconds")
+    previous = None
+    if st.get("previous"):
+        p = st["previous"]
+        previous = VerifierRegistry.from_bytes(p["registry"].encode(), p["signatures"], TrustRoot.from_bytes(p["trust_root"].encode()))
+    why = check_registry_update(registry, st.get("accepted_serial"), st.get("accepted_digest"), None, previous)
+    if why:
+        print(json.dumps({"ok": False, "error": f"registry refused: {why}", "registry_refused": {
+            "reason": why, "offered_serial": registry.serial, "offered_digest": registry.digest,
+            "accepted_serial": st.get("accepted_serial") if st.get("accepted_serial") is not None
+            else (previous.serial if previous else None)}}))
+        sys.exit(0)
+    if registry_in_force(registry, {"evaluation_time": st["server_time"]}) is None:
+        return None, "own_expired", False  # decided as without a registry, as the kernel does
+    return registry, "own", True
+
+
 def main():
     try:
         job = json.load(sys.stdin)
@@ -203,6 +245,9 @@ def main():
                                                   TrustRoot.from_file(DATA / "test-trust-root.json"))
     except (RegistryError, KeyError, TypeError, ValueError) as e:
         fail(f"registry not accepted: {e}")
+    accept = False
+    if registry_status == "own":
+        registry, registry_status, accept = own_registry_checks(registry, job.get("artifact"))
     kernel = VerifierKernel(registry)
     for b in json.loads((DATA / "bindings.json").read_text()):
         kernel.load_binding(b)
@@ -217,6 +262,8 @@ def main():
             "decision_id": d.decision_id, "artifact_id": d.artifact_id, "status": d.status.value,
             "state": d.final_epistemic_state.value if d.final_epistemic_state else None,
             "verifier_version": gravit_verifier.__version__, "registry_status": registry_status}
+    if accept:
+        meta["registry_accept"] = {"serial": registry.serial, "digest": registry.digest}
     sys.stdout.write(canon(meta) + "\n" + result + "\n")
 
 if __name__ == "__main__":

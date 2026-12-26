@@ -41,6 +41,38 @@ The result in the response is the verifier's canonical JSON; `result_sha256` in 
 Early service (October 2026). Plans and prices are planned, not yet sold. The bundled registry and trust root
 are **test keys** from the verifier's test suite; bring your own registry for real use.
 
+## Your own registry: rollback protection
+
+A registry that the root key holders replaced, for example to revoke a compromised key, still carries valid
+root signatures. Since verifier v0.12.0 the service checks every own registry (`"registry"` in the request)
+against the newest one your account has used (`check_registry_update`, docs/registry-rollback.md of the verifier):
+
+- **The first trust root your account uses is pinned.** A request with another trust root is refused (422).
+- **Serial.** A registry with a lower `registry_serial` than the accepted one, another registry with the same
+  serial, or a registry without a serial once one with a serial was accepted is refused (422). So is a registry
+  that drops a key of the previous one, changes a key's operator or `valid_from`, lifts a revocation or no longer
+  lists a withdrawn mandate event. Until your account has used a registry with a serial, registries without one
+  are accepted as before.
+- **Clock.** `artifact.context.evaluation_time` is required and must be within 5 minutes of the service clock,
+  in either direction (setting `GV_EVAL_MAX_SKEW`, seconds); otherwise 422. Otherwise an old record could be
+  presented as fresh by naming a past time.
+- **Expiry** is judged by the service clock. An expired registry is not refused: the decision is made as without
+  a registry, as the kernel does, and the receipt says `"registry_status": "own_expired"`. It is not stored as
+  accepted.
+- Check, decision and stored serial run under one lock, so two parallel requests cannot both pass against the
+  same state. A refusal makes no receipt; it is recorded in the service's own table `registry_refusals`
+  (account, trust root, offered and accepted serial, reason), also when nothing else is stored.
+- **The test registry is not affected:** no evaluation_time is required and no clock limit applies, so the
+  golden vectors stay reproducible. Receipts name the registry a decision used: `"registry_status"` is `test`
+  (published test keys, not for real use), `own`, `own_expired` or `none`.
+
+**Replacing your trust root** (for example after a root key holder's key is replaced): send the SHA-256 of the
+new trust root file and the reason in writing to the operator. The operator runs
+`php admin.php allow-root <account> <sha256> <reason>`; the old trust root stops at once, the accepted serial and
+the previous registry stay, and the action is written to the service's `admin_log`. The first registry under the
+new root must still have a higher serial and keep the keys and revocations of the previous one.
+`php admin.php registry <account>` shows the pinned root, the accepted serial and the last refusals.
+
 ## Public receipt log
 
 Once a day `private/publish_log.py` builds an RFC 9162 Merkle tree over the entry hashes of **all**
