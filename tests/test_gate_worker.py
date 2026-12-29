@@ -1,4 +1,4 @@
-"""Capability Gate 0.3 in the worker, without the API: python3 tests/test_gate_worker.py
+"""Capability Gate 0.4.1 in the worker, without the API: python3 tests/test_gate_worker.py
 (run where the service runs: gravit_verifier and cryptography must be importable)."""
 import base64, json, os, subprocess, sys
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -52,8 +52,15 @@ m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": p2}, "
 check("no consequence class: refused", r["state"] == "UNKNOWN" and m["consume"] == [])
 
 m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY}, "decision": VF})
-check("frontier + Verified Fact of this account: SAFE, decision consumed",
-      r["state"] == "SAFE" and m["consume"] == [["decision", VF["decision_id"]]])
+check("frontier + Verified Fact of this account: SAFE, decision and action claimed",
+      r["state"] == "SAFE" and m["consume"] == [["decision", VF["decision_id"]], ["action", H]])
+
+m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY},
+            "decision": dict(VF, decision_id="d000000000000002"), "used": [["action", H]]})
+check("same action with another decision: not permitted (0.4)", r["state"] == "FRONTIER" and m["consume"] == [])
+
+m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY}, "decision": VF, "account": "not-a-number"})
+check("account ledger cannot be read: nothing permitted", not r["permitted"] and m["consume"] == [])
 
 m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY}, "decision": VF,
             "used": [["decision", VF["decision_id"]]]})
@@ -77,7 +84,17 @@ check("financial with unsigned grant: escalate", r["state"] == "UNKNOWN" and r["
 m, r = run({"gate": {"capability": "pay", "action": ACTION, "policy": pol_pay, "grants": [cg.sign(grant, alice)],
                      "trust": {"principals": {"user:alice": alice_pub}}}})
 check("financial with signed explicit grant: SAFE, grant consumed",
-      r["state"] == "SAFE" and m["consume"] == [["grant", "g1"]])
+      r["state"] == "SAFE" and m["consume"] == [["grant", "g1"], ["action", H]])
+
+g2 = dict(grant, grant_id="g2")
+m, r = run({"gate": {"capability": "pay", "action": ACTION, "policy": pol_pay, "grants": [cg.sign(g2, alice)],
+                     "trust": {"principals": {"user:alice": alice_pub}}}, "used": [["action", H]]})
+check("same payment with another grant: not permitted (0.4)", r["state"] != "SAFE" and m["consume"] == [])
+
+m, r = run({"gate": {"capability": "pay", "action": ACTION, "policy": pol_pay,
+                     "grants": [cg.sign(dict(grant, principal=["user:alice"]), alice)],
+                     "trust": {"principals": {"user:alice": alice_pub}}}})
+check("grant with a principal that is not a string: refused, no crash (0.4.1)", m["ok"] and r["state"] != "SAFE")
 
 m, r = run({"gate": {"capability": "pay", "action": ACTION, "policy": pol_pay, "grants": [cg.sign(grant, alice)],
                      "trust": {"principals": {"user:alice": alice_pub}}}, "used": [["grant", "g1"]]})

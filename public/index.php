@@ -1,7 +1,7 @@
 <?php
 // Gravit Verifier hosted API v1. Routes: POST /api/v1/verify, GET /api/v1/decisions[/{decision_id}],
 // GET /api/v1/export, GET /api/v1/usage, GET /api/v1/service-key, GET /api/v1/status, GET /api/v1/openapi.json,
-// POST /api/v1/gate (Capability Gate 0.3).
+// POST /api/v1/gate (Capability Gate 0.4.1).
 declare(strict_types=1);
 // The private directory sits in the account's home: two levels up on the current host, three on the former one.
 $gvPrivate = getenv('GV_PRIVATE') ?: (is_dir(dirname(__DIR__, 2) . '/verifier-service') ? dirname(__DIR__, 2) : dirname(__DIR__, 3)) . '/verifier-service';
@@ -126,7 +126,8 @@ if ($path === '/v1/gate' && $method === 'POST') {
         if (!$decision) { err(404, 'no decision with this decision_id in your account'); }
     }
     unset($g['decision_id']);
-    // Decisions and grants of this request that this account has already used (single use, Capability Gate 0.3).
+    // Decisions and grants of this request that this account has already used. Actions already run are read by
+    // the worker from gate_used (Capability Gate 0.4.1); the insert in gv_record decides a race.
     $cand = [];
     if ($decision) { $cand[] = ['decision', (string)$decision['decision_id']]; }
     foreach ((is_array($g['grants'] ?? null) ? $g['grants'] : []) as $gr) {
@@ -135,14 +136,14 @@ if ($path === '/v1/gate' && $method === 'POST') {
     $used = [];
     $q = gv_db()->prepare('SELECT 1 FROM gate_used WHERE account_id = ? AND kind = ? AND id = ?');
     foreach ($cand as $c) { $q->execute([$acct['id'], $c[0], $c[1]]); if ($q->fetchColumn()) { $used[] = $c; } }
-    try { [$meta, $result] = gv_run_worker(json_encode(['gate' => $g, 'decision' => $decision, 'used' => $used], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)); }
+    try { [$meta, $result] = gv_run_worker(json_encode(['gate' => $g, 'decision' => $decision, 'used' => $used, 'account' => (int)$acct['id']], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)); }
     catch (Throwable $e) { err(500, 'the gate could not run; please try again'); }
     if (empty($meta['ok'])) { err(422, $meta['error'] ?? 'request rejected'); }
     $consume = is_array($meta['consume'] ?? null) ? $meta['consume'] : [];
     unset($meta['consume']);
     try { [$receipt, $sig, $hash, $sig2] = gv_record($acct, $meta, $result, $consume); }
     catch (RuntimeException $e) {
-        if ($e->getMessage() === 'GV_ALREADY_USED') { err(409, 'this decision or grant has already permitted an action'); }
+        if ($e->getMessage() === 'GV_ALREADY_USED') { err(409, 'this action, decision or grant has already been used; a repeat needs another action'); }
         throw $e;
     }
     http_response_code(200);

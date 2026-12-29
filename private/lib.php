@@ -29,7 +29,7 @@ function gv_db(): PDO {
                  created TEXT NOT NULL, decision_id TEXT NOT NULL, artifact_id TEXT NOT NULL, state TEXT, status TEXT NOT NULL,
                  receipt TEXT NOT NULL, signature TEXT NOT NULL, entry_hash TEXT NOT NULL, result TEXT NOT NULL,
                  PRIMARY KEY (account_id, seq))');
-    // Capability Gate 0.3 (Dec 2026): decisions and grants that have permitted an action; each permits one action once.
+    // Capability Gate (Dec 2026): actions (0.4), decisions and grants (0.3) already used; each is used once.
     $db->exec('CREATE TABLE IF NOT EXISTS gate_used (account_id INTEGER NOT NULL REFERENCES accounts(id), kind TEXT NOT NULL,
                  id TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (account_id, kind, id))');
     // Registry rollback (verifier v0.12.0, 26 Dec 2026): per account the pinned trust root and the newest

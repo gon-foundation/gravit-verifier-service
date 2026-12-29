@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from graviteron_evidence import VERSION as GRAVITERON_VERSION, graviteron  # noqa: E402
 import capability_gate as cg  # noqa: E402
 
-GATE_VERSION = "capability-gate 0.3.0"
+GATE_VERSION = "capability-gate 0.4.1"
 
 DATA = Path(__file__).resolve().parent / "data"
 
@@ -98,18 +98,20 @@ def status():
 
 
 def gate(job):
-    """Capability Gate 0.3 for one action.
+    """Capability Gate 0.4.1 for one action.
 
     job: {"gate": {"capability", "action" | "action_hash", "policy", "overrides", "grants", "context",
                    "trust": {"principals": {...}, "authorities": {...}}},
           "decision": optional {"artifact_id", "decision_id", "state", "status"} read by the API from this account,
-          "used": [[kind, id], ...] decisions and grants this account has already used (from the API's ledger)}.
+          "used": [[kind, id], ...] decisions and grants this account has already used (from the API's ledger),
+          "account": the account id, so the worker can read which actions this account has already run}.
 
     The decision is never taken from the client: the API looks it up in the account, and this worker
     signs it with a key that exists only for this call, so it is the only verifier the gate trusts.
     Grants and overrides must be signed by the keys the caller lists under trust; any "verifiers"
-    in the caller's trust are dropped. A decision or a grant permits one action once: the keys it
-    consumes are returned in "consume" and the API stores them in the same transaction as the receipt.
+    in the caller's trust are dropped. An action is permitted once, and a decision or a grant permits
+    one action once (0.4): the keys the gate claims, ("action", hash) included, are returned in "consume",
+    and the API stores them in the same transaction as the receipt, where a unique key decides a race.
     """
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -153,12 +155,35 @@ def gate(job):
         decision = cg.sign({"action_hash": d.get("artifact_id"), "decision_id": d.get("decision_id"),
                             "state": d.get("state"), "verdict": True if verified else None, "key_id": "service"}, sk)
 
+    account = job.get("account")
+
     class Recorded(cg.Ledger):
+        """Sees what the API passed and what the account's ledger holds; the claim itself is made by the API."""
         consumed = []
 
-        def consume(self, keys):
+        def seen(self, key):
+            if super().seen(key):
+                return True
+            if account is None:
+                return False
+            import sqlite3
+            try:
+                con = sqlite3.connect(f"file:{DATA / 'service.sqlite'}?mode=ro", uri=True)
+                try:
+                    row = con.execute("SELECT 1 FROM gate_used WHERE account_id = ? AND kind = ? AND id = ?",
+                                      (int(account), str(key[0]), str(key[1]))).fetchone()
+                finally:
+                    con.close()
+            except (sqlite3.Error, TypeError, ValueError):
+                return True  # the ledger cannot be read: treat the key as used, so nothing is permitted
+            return row is not None
+
+        def claim(self, keys):
+            keys = list(keys)
+            if any(self.seen(k) for k in keys):
+                return False
             self.consumed = [list(k) for k in keys]
-            super().consume(keys)
+            return True
 
     ledger = Recorded(tuple(u) for u in job.get("used") or [])
     try:
