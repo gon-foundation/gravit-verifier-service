@@ -59,7 +59,7 @@ m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY
             "decision": dict(VF, decision_id="d000000000000002"), "used": [["action", H]]})
 check("same action with another decision: not permitted (0.4)", r["state"] == "FRONTIER" and m["consume"] == [])
 
-m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY}, "decision": VF, "account": 1})
+m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY}, "decision": VF, "account": "not-a-number"})
 check("account ledger cannot be read: nothing permitted", not r["permitted"] and m["consume"] == [])
 
 m, r = run({"gate": {"capability": "publish", "action": ACTION, "policy": POLICY}, "decision": VF,
